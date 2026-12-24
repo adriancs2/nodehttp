@@ -1,0 +1,195 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const http = require('node:http');
+const net = require('node:net');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { HttpServer, ServerOptions, HttpException, Request, Response, WebApp, HttpContext } = require('../src');
+
+async function startServer(handler, configure) {
+  const opts = new ServerOptions();
+  opts.listenHttp('127.0.0.1', 0);
+  opts.keepAliveTimeoutMs = 2000;
+  if (configure) configure(opts);
+  const server = new HttpServer(opts);
+  await server.start(handler);
+  const { port } = server.localEndpoints[0];
+  return { server, port };
+}
+
+function request(port, { method = 'GET', path: p = '/', headers = {}, body } = {}) {
+  return new Promise((resolve, reject) => {
+    const req = http.request({ host: '127.0.0.1', port, method, path: p, headers, agent: false }, (res) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks).toString('utf8') }));
+    });
+    req.on('error', reject);
+    if (body) req.write(body);
+    req.end();
+  });
+}
+
+test('sync handler writes a buffered response with Content-Length', async () => {
+  const { server, port } = await startServer((ctx) => {
+    ctx.response.contentType = 'text/plain';
+    ctx.response.write('hello ' + ctx.request.path);
+  });
+  try {
+    const r = await request(port, { path: '/world' });
+    assert.equal(r.status, 200);
+    assert.equal(r.body, 'hello /world');
+    assert.equal(r.headers['content-length'], String('hello /world'.length));
+    assert.match(r.headers['content-type'], /text\/plain/);
+  } finally {
+    await server.stop();
+  }
+});
+
+test('async handler and query/form parsing', async () => {
+  const { server, port } = await startServer(async (ctx) => {
+    await new Promise((r) => setTimeout(r, 5));
+    const q = ctx.request.queryString.get('q');
+    const f = ctx.request.form.get('name');
+    ctx.response.write(JSON.stringify({ q, f }));
+  });
+  try {
+    const r = await request(port, {
+      method: 'POST',
+      path: '/s?q=a%20b',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'Content-Length': Buffer.byteLength('name=Zoe+K') },
+      body: 'name=Zoe+K',
+    });
+    assert.equal(r.status, 200);
+    assert.deepEqual(JSON.parse(r.body), { q: 'a b', f: 'Zoe K' });
+  } finally {
+    await server.stop();
+  }
+});
+
+test('HttpException sets the status; other errors become 500', async () => {
+  const { server, port } = await startServer((ctx) => {
+    if (ctx.request.path === '/missing') throw new HttpException(404, 'nope <b>');
+    throw new Error('boom');
+  });
+  try {
+    const a = await request(port, { path: '/missing' });
+    assert.equal(a.status, 404);
+    assert.match(a.body, /nope &lt;b&gt;/);
+    const b = await request(port, { path: '/x' });
+    assert.equal(b.status, 500);
+    assert.match(b.body, /500 Internal Server Error/);
+  } finally {
+    await server.stop();
+  }
+});
+
+test('Response.end() stops the handler and still sends the response', async () => {
+  let after = false;
+  const { server, port } = await startServer((ctx) => {
+    ctx.response.statusCode = 202;
+    ctx.response.write('early');
+    ctx.response.end();
+    after = true;
+  });
+  try {
+    const r = await request(port);
+    assert.equal(r.status, 202);
+    assert.equal(r.body, 'early');
+    assert.equal(after, false);
+  } finally {
+    await server.stop();
+  }
+});
+
+test('static file: ETag, 304 revalidation and byte ranges', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nodehttp-'));
+  fs.writeFileSync(path.join(dir, 'site.css'), 'body{color:red}');
+  const { server, port } = await startServer((ctx) => {
+    const r = ctx.response;
+    if (!r.transmitFile(path.join(dir, ctx.request.path.slice(1)))) r.statusCode = 404;
+  });
+  try {
+    const first = await request(port, { path: '/site.css' });
+    assert.equal(first.status, 200);
+    assert.equal(first.body, 'body{color:red}');
+    assert.match(first.headers['content-type'], /text\/css/);
+    const etag = first.headers.etag;
+    assert.ok(etag);
+
+    const cached = await request(port, { path: '/site.css', headers: { 'If-None-Match': etag } });
+    assert.equal(cached.status, 304);
+
+    const part = await request(port, { path: '/site.css', headers: { Range: 'bytes=0-3' } });
+    assert.equal(part.status, 206);
+    assert.equal(part.body, 'body');
+    assert.equal(part.headers['content-range'], `bytes 0-3/${'body{color:red}'.length}`);
+  } finally {
+    await server.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('oversized body gets 413', async () => {
+  const { server, port } = await startServer(() => {}, (o) => { o.maxRequestBodySize = 10; });
+  try {
+    const r = await request(port, { method: 'POST', headers: { 'Content-Length': 100 }, body: 'x'.repeat(100) });
+    assert.equal(r.status, 413);
+  } finally {
+    await server.stop();
+  }
+});
+
+test('raw socket: keep-alive serves two pipelined requests', async () => {
+  const { server, port } = await startServer((ctx) => {
+    ctx.response.write('pong:' + ctx.request.path);
+  });
+  try {
+    const result = await new Promise((resolve, reject) => {
+      const s = net.connect(port, '127.0.0.1');
+      let data = '';
+      s.on('data', (d) => {
+        data += d.toString('latin1');
+        if ((data.match(/pong:/g) || []).length === 2) { s.end(); resolve(data); }
+      });
+      s.on('error', reject);
+      s.write('GET /one HTTP/1.1\r\nHost: x\r\n\r\nGET /two HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n');
+    });
+    assert.match(result, /pong:\/one/);
+    assert.match(result, /pong:\/two/);
+  } finally {
+    await server.stop();
+  }
+});
+
+test('raw socket: malformed request gets 400 and the connection closes', async () => {
+  const { server, port } = await startServer(() => {});
+  try {
+    const text = await new Promise((resolve, reject) => {
+      const s = net.connect(port, '127.0.0.1');
+      let data = '';
+      s.on('data', (d) => { data += d.toString('latin1'); });
+      s.on('close', () => resolve(data));
+      s.on('error', reject);
+      s.write('GET / HTTP/1.1\nHost: x\n\n');
+    });
+    assert.match(text, /^HTTP\/1\.1 400 /);
+  } finally {
+    await server.stop();
+  }
+});
+
+test('WebApp helpers: encoders and mapPath containment', () => {
+  assert.equal(WebApp.htmlEncode('<a href="x">&'), '&lt;a href=&quot;x&quot;&gt;&amp;');
+  assert.equal(WebApp.htmlDecode('&lt;b&gt; &#65; &#x42;'), '<b> A B');
+  assert.equal(WebApp.urlEncode('a b/é'), 'a+b%2f%c3%a9');
+  assert.throws(() => WebApp.mapPath('../../etc/passwd'), HttpException);
+});
+
+test('HttpContext.current is only set inside a run', () => {
+  assert.equal(HttpContext.current, null);
+  assert.throws(() => Request.path, /only available during an active HTTP request/);
+  assert.equal(typeof Response.write, 'function');
+});

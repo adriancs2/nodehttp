@@ -1,0 +1,5 @@
+body { font-family: system-ui, sans-serif; margin: 0; color: #1d2a2a; background: #f6fbfa; }
+nav { padding: 12px 20px; background: #e0f3ef; }
+nav a { color: #0b5d52; text-decoration: none; margin-right: 8px; }
+main { padding: 20px; }
+.page-404 h1 { color: #9b1c1c; }

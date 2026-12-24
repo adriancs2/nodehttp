@@ -1,0 +1,26 @@
+.page-books .card-book {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 0.75rem 1rem;
+  margin-bottom: 0.6rem;
+}
+
+.page-books .book-actions {
+  display: flex;
+  gap: 0.5rem;
+}
+
+.page-books .btn-delete {
+  background: #cf222e;
+}
+
+.page-books .toolbar,
+.page-books .form-actions {
+  display: flex;
+  gap: 0.6rem;
+  align-items: center;
+  margin-top: 0.85rem;
+}

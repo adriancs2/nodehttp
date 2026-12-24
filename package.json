@@ -1,0 +1,36 @@
+{
+  "name": "@adriancs/nodehttp",
+  "version": "0.1.0",
+  "description": "Zero-dependency HTTP/1.1 micro web framework for Node.js, built on node:http (llhttp).",
+  "main": "src/index.js",
+  "license": "Unlicense",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/adriancs2/nodehttp.git"
+  },
+  "homepage": "https://github.com/adriancs2/nodehttp#readme",
+  "keywords": [
+    "http",
+    "web",
+    "server",
+    "framework",
+    "zero-dependency",
+    "micro-framework",
+    "nodejs"
+  ],
+  "files": [
+    "src/",
+    "docs/",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "start": "node examples/simple-basic-demo.js",
+    "start:app": "node examples/reference-app/Program.js",
+    "start:demo": "node examples/demo/server.js",
+    "test": "node --test"
+  }
+}

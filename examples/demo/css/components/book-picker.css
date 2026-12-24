@@ -1,0 +1,19 @@
+.bookpicker-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.bookpicker-item {
+  background: #f6f8fa;
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 0.35rem 0.7rem;
+}
+
+.bookpicker-item.is-selected {
+  background: var(--accent);
+  color: #fff;
+  border-color: var(--accent);
+}
