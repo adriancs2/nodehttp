@@ -4,6 +4,8 @@
 // adds the cshttp rules: limits, error pages, forwarded headers, graceful shutdown, and the
 // hand-off to the application handler.
 
+const fs = require('node:fs');
+const path = require('node:path');
 const http = require('node:http');
 const https = require('node:https');
 const { HttpRequest } = require('../web/request');
@@ -25,7 +27,9 @@ class HttpServer {
     this.localEndpoints = [];
     this._servers = [];
     this._sockets = new Set();
+    this._busy = new Map(); // open socket (TLSSocket for HTTPS) -> requests being answered on it
     this._served = new WeakMap(); // socket -> requests served on it
+    this._tlsTimers = [];
     this._started = false;
     this._stopPromise = null;
     this._activeRequests = 0;
@@ -68,6 +72,7 @@ class HttpServer {
         this.localEndpoints.push({ address: a.address, port: a.port });
       }
     } catch (ex) {
+      this._clearTlsTimers();
       for (const s of this._servers) { try { s.close(); } catch { /* ignore */ } }
       this._servers = [];
       throw ex;
@@ -83,38 +88,102 @@ class HttpServer {
       requestTimeout: 0, // total time is not capped; body pacing is enforced in readBody
     };
     const listener = (req, res) => { this._onRequest(req, res, binding); };
-    const srv = binding.isHttps
-      ? https.createServer({ ...binding.tls, ...nodeOptions, handshakeTimeout: o.tlsHandshakeTimeoutMs }, listener)
-      : http.createServer(nodeOptions, listener);
+    let srv;
+    if (binding.isHttps) {
+      const tls = this._loadTls(binding.tls);
+      srv = https.createServer({ ...tls, ...nodeOptions, handshakeTimeout: o.tlsHandshakeTimeoutMs }, listener);
+      this._watchTls(srv, binding, tls);
+    } else {
+      srv = http.createServer(nodeOptions, listener);
+    }
 
     srv.maxConnections = o.maxConnections;
     srv.on('connection', (socket) => {
+      // srv.maxConnections counts one listener only; the limit covers all of them together.
+      if (o.maxConnections > 0 && this._sockets.size >= o.maxConnections) {
+        socket.destroy();
+        return;
+      }
       this._totalConnections++;
       this._sockets.add(socket);
       socket.once('close', () => this._sockets.delete(socket));
+    });
+    // The socket requests arrive on: for HTTPS that is the TLS socket, not the TCP one.
+    srv.on(binding.isHttps ? 'secureConnection' : 'connection', (socket) => {
+      if (socket.destroyed) return;
+      if (this.stopping) { socket.destroy(); return; }
+      this._busy.set(socket, 0);
+      socket.once('close', () => this._busy.delete(socket));
     });
     srv.on('tlsClientError', (e) => this.logMessage(`TLS handshake failed on ${binding}: ${e.message}`));
     return srv;
   }
 
+  /** Returns node:tls options with certFile / keyFile read into cert / key. */
+  _loadTls({ certFile, keyFile, ...tls }) {
+    const read = (file) => fs.readFileSync(path.resolve(WebApp.applicationPhysicalPath, file));
+    if (certFile) tls.cert = read(certFile);
+    if (keyFile) tls.key = read(keyFile);
+    return tls;
+  }
+
   /**
-   * Graceful stop: stops accepting, closes idle connections, lets running requests finish
-   * (up to shutdownTimeoutMs), then destroys the rest and waits for background work.
+   * Checks certFile / keyFile regularly and switches to a renewed certificate (Let's Encrypt)
+   * without a restart. While the new files are unusable the old certificate stays in use.
+   */
+  _watchTls(srv, binding, current) {
+    const interval = this.options.tlsReloadIntervalMs;
+    if (!(interval > 0) || !(binding.tls.certFile || binding.tls.keyFile)) return;
+    let lastError = null;
+    const timer = setInterval(() => {
+      try {
+        const next = this._loadTls(binding.tls);
+        if (String(next.cert) !== String(current.cert) || String(next.key) !== String(current.key)) {
+          srv.setSecureContext(next); // throws when the certificate and key do not match
+          current = next;
+          this.logMessage(`Reloaded the TLS certificate for ${binding}`);
+        }
+        lastError = null;
+      } catch (ex) {
+        if (ex.message === lastError) return; // report each problem once, not on every check
+        lastError = ex.message;
+        const message = `Could not reload the TLS certificate for ${binding}, still using the old one: ${ex.message}`;
+        if (typeof this.options.log === 'function') this.logMessage(message);
+        else console.error(`[nodehttp] ${message}`);
+      }
+    }, interval);
+    timer.unref();
+    this._tlsTimers.push(timer);
+  }
+
+  _clearTlsTimers() {
+    for (const t of this._tlsTimers) clearInterval(t);
+    this._tlsTimers = [];
+  }
+
+  /**
+   * Graceful stop: stops accepting, closes idle connections, lets running requests finish,
+   * destroys the rest, then cancels background work and waits for it. The whole stop takes
+   * at most shutdownTimeoutMs.
    */
   stop() {
     if (this._stopPromise) return this._stopPromise;
     this.stopping = true;
+    this._clearTlsTimers();
+    const deadline = Date.now() + this.options.shutdownTimeoutMs;
     this._stopPromise = (async () => {
       const closed = Promise.all(this._servers.map((s) => new Promise((resolve) => {
         s.close(() => resolve());
-        s.closeIdleConnections();
       })));
+      // Not closeIdleConnections(): it misses connections that become idle just afterwards and
+      // ones that never sent a request. Busy connections are closed in _trackRequest.
+      for (const [socket, count] of [...this._busy]) if (count === 0) socket.destroySoon();
       const timer = setTimeout(() => {
         for (const socket of this._sockets) socket.destroy();
       }, this.options.shutdownTimeoutMs);
       await closed;
       clearTimeout(timer);
-      if (this._started) await WebApp.initiateShutdown(this.options.shutdownTimeoutMs);
+      if (this._started) await WebApp.initiateShutdown(Math.max(0, deadline - Date.now()));
     })();
     return this._stopPromise;
   }
@@ -125,7 +194,20 @@ class HttpServer {
 
   // ---- request pipeline ----
 
+  /** Counts the request on its socket; during stop() the socket closes after its last response. */
+  _trackRequest(socket, res) {
+    if (!this._busy.has(socket)) return;
+    this._busy.set(socket, this._busy.get(socket) + 1);
+    res.once('close', () => {
+      if (!this._busy.has(socket)) return;
+      const count = this._busy.get(socket) - 1;
+      this._busy.set(socket, count);
+      if (this.stopping && count === 0) socket.destroySoon(); // sends what is still queued first
+    });
+  }
+
   async _onRequest(req, res, binding) {
+    this._trackRequest(req.socket, res);
     this._totalRequests++;
     this._activeRequests++;
     try {
@@ -236,7 +318,10 @@ class HttpServer {
     }
     const method = head ? head.method : '?';
     const target = head ? head.target : '?';
-    this.logMessage(`Unhandled exception for ${method} ${target}: ${ex && ex.stack ? ex.stack : ex}`);
+    const message = `Unhandled exception for ${method} ${target}: ${ex && ex.stack ? ex.stack : ex}`;
+    // Never lose an error silently: use the console when the application set no handler.
+    if (typeof h !== 'function' && typeof this.options.log !== 'function') console.error(`[nodehttp] ${message}`);
+    else this.logMessage(message);
   }
 }
 

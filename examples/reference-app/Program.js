@@ -11,7 +11,7 @@
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
-const { WebApp, Request, Response, HttpCookie, SameSite, HttpException } = require('../../src');
+const { WebApp, Request, Response, HttpCookie, SameSite, HttpException, StaticFiles } = require('../../src');
 
 // ---------- ApiHelper ----------
 
@@ -200,17 +200,24 @@ function apiHandler() {
 
 // ---------- OnRequest (the router) ----------
 
+const STATIC_FOLDERS = ['css', 'js'];
+
 function onRequest() {
   const p = Request.path.toLowerCase();
 
   // 1. Block private folders.
   if (p.startsWith('/app_data') || p.startsWith('/bin') || p.startsWith('/obj')) return notFoundPage();
 
-  // 2. Static files (versioned URLs are cached for a year).
-  if (p.startsWith('/css/') || p.startsWith('/js/') || p === '/favicon.ico') {
+  // 2. Static files (versioned URLs are cached for a year). safeCombine returns null for paths
+  //    that leave their own folder, such as "/js/../Program.js".
+  const folder = STATIC_FOLDERS.find((f) => p.startsWith(`/${f}/`));
+  if (folder || p === '/favicon.ico') {
+    const filePath = folder
+      ? StaticFiles.safeCombine(WebApp.mapPath(`~/${folder}`), p.slice(folder.length + 2))
+      : WebApp.mapPath('~/favicon.ico');
     const hasVersion = !!Request.queryString.get('v');
     Response.setHeader('Cache-Control', hasVersion ? 'public, max-age=31536000, immutable' : 'public, no-cache');
-    if (!Response.transmitFile(WebApp.mapPath(p))) notFoundPage();
+    if (!Response.transmitFile(filePath)) notFoundPage();
     return;
   }
 
@@ -228,7 +235,11 @@ function onRequest() {
   return notFoundPage();
 }
 
-WebApp.run(8080, onRequest).catch((ex) => {
-  console.error(ex);
-  process.exit(1);
-});
+if (require.main === module) {
+  WebApp.run(8080, onRequest).catch((ex) => {
+    console.error(ex);
+    process.exit(1);
+  });
+}
+
+module.exports = { onRequest, rootDir: __dirname };

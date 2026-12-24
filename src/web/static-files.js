@@ -244,7 +244,7 @@ function tryServe(context, options) {
     }
   }
 
-  res.transmitFile(full);
+  res.transmitFileRange(full, 0, length); // headers and conditions were handled above
   return true;
 }
 

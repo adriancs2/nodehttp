@@ -15,6 +15,8 @@ const state = {
   ports: [8080],
   address: '127.0.0.1',
   useEnvironmentPort: true,
+  https: null,        // settings from useHttps()
+  httpsBinding: null, // the binding run() made from them
   root: null,
   controller: new AbortController(),
   pending: new Set(),
@@ -116,19 +118,28 @@ function applicationPhysicalPath() {
 
 /**
  * Maps "~/x", "/x" or "x" to a physical path under the application root.
- * Paths that escape the root throw.
+ * Throws HttpException(400) for ":", control characters, ".." segments (even when the result
+ * would stay under the root, so "/js/../engine/x.js" cannot reach a private folder) and
+ * segments ending with a dot or space, which Windows silently strips.
+ * Backslashes are treated as "/".
  */
 function mapPath(virtualPath) {
   const root = applicationPhysicalPath();
   const rootNoSep = root.replace(/[\\/]+$/, '');
   if (!virtualPath || virtualPath === '~' || virtualPath === '~/' || virtualPath === '/') return rootNoSep;
   if (virtualPath.includes(':')) {
-    throw new Error(`'${virtualPath}' is a physical path, but a virtual path was expected.`);
+    throw new HttpException(400, `'${virtualPath}' is a physical path, but a virtual path was expected.`);
   }
+  if (/[\x00-\x1f]/.test(virtualPath)) throw new HttpException(400, 'The path contains control characters.');
   let v = virtualPath.replace(/\\/g, '/');
   if (v.startsWith('~/')) v = v.slice(2);
   else if (v.startsWith('/')) v = v.slice(1);
-  const full = path.resolve(path.join(rootNoSep, ...v.split('/')));
+  const segments = v.split('/');
+  if (segments.includes('..')) throw new HttpException(400, "The path must not contain '..' segments.");
+  if (segments.some((s) => s !== '.' && /[. ]$/.test(s))) {
+    throw new HttpException(400, 'Path segments must not end with a dot or space.');
+  }
+  const full = path.resolve(path.join(rootNoSep, ...segments));
   const rel = path.relative(rootNoSep, full);
   if (rel.startsWith('..') || path.isAbsolute(rel)) {
     throw new HttpException(400, 'Cannot use a leading .. to exit above the top directory.');
@@ -180,9 +191,24 @@ function beginHosting(physicalPath) {
 }
 
 /**
+ * Makes run() listen for HTTPS as well. Call it before run().
+ * certFile / keyFile are PEM paths (relative ones start at the application root) and are
+ * reloaded when they change, so renewed certificates need no restart. cert / key take PEM
+ * contents instead. address defaults to WebApp.address. Other properties go to node:tls.
+ */
+function useHttps({ port = 443, address = null, ...tls } = {}) {
+  validatePort(port);
+  new ServerOptions().listenHttps('127.0.0.1', port, tls); // reports missing settings right away
+  state.https = { port, address, tls };
+}
+
+/**
  * Starts the server and returns it (Node keeps running while it listens).
  * Usage: WebApp.run(handler) | WebApp.run(8080, handler) | WebApp.run(8080, 9090, handler)
  *        | WebApp.run([8080, 9090], handler).
+ * Port 0 lets the operating system choose a free port; read it from WebApp.port afterwards.
+ * HTTPS comes from WebApp.useHttps() or WebApp.options.listenHttps(); with either of them,
+ * WebApp.run([], handler) listens for HTTPS only.
  * Ctrl+C / SIGTERM stop the server gracefully.
  */
 async function run(...args) {
@@ -192,10 +218,13 @@ async function run(...args) {
   if (args.length === 0) ports = state.ports;
   else if (Array.isArray(args[0])) ports = args[0];
   else ports = args;
-  if (!ports || ports.length === 0) throw new RangeError('At least one port must be specified.');
+  const opts = getOptions();
+  const secure = opts.bindings.filter((b) => b.isHttps && b !== state.httpsBinding);
+  if (!ports || (ports.length === 0 && !state.https && secure.length === 0)) {
+    throw new RangeError('At least one port must be specified.');
+  }
   ports.forEach(validatePort);
 
-  const opts = getOptions();
   if (!opts.contentRoot) opts.contentRoot = defaultBaseDir();
 
   let bind = state.address || '127.0.0.1';
@@ -203,7 +232,6 @@ async function run(...args) {
   const env = state.useEnvironmentPort ? resolveEnvironmentBinding() : null;
   if (env) {
     effective = [env.port];
-    state.port = env.port;
     state.ports = effective;
     bind = env.address;
     if (env.trustLoopback) {
@@ -213,15 +241,22 @@ async function run(...args) {
 
   const { HttpServer } = require('./server/http-server');
   opts.bindings = [];
-  const wildcard = bind === '0.0.0.0' || bind === '::';
-  const urls = [];
-  for (const p of effective) {
-    opts.listenHttp(bind, p);
-    urls.push(`http://${wildcard ? '*' : 'localhost'}:${p}/`);
+  for (const p of effective) opts.listenHttp(bind, p);
+  opts.bindings.push(...secure);
+  if (state.https) {
+    const { address, port, tls } = state.https;
+    opts.listenHttps(address || state.address || '127.0.0.1', port, tls);
+    state.httpsBinding = opts.bindings[opts.bindings.length - 1];
   }
 
   const server = new HttpServer(opts);
   await server.start(handler);
+  // Endpoints are in binding order and hold the real port, also when port 0 was requested.
+  state.port = server.localEndpoints[0].port;
+  const urls = opts.bindings.map((b, i) => {
+    const wildcard = b.address === '0.0.0.0' || b.address === '::';
+    return `${b.isHttps ? 'https' : 'http'}://${wildcard ? '*' : 'localhost'}:${server.localEndpoints[i].port}/`;
+  });
   console.log(`Server running at ${urls.join(', ')} (Press Ctrl+C to stop)`);
 
   const shutdown = () => { server.stop().finally(() => process.exit(0)); };
@@ -280,6 +315,7 @@ const WebApp = {
   get pendingBackgroundWorkItems() { return state.pending.size; },
 
   run,
+  useHttps,
   resolveEnvironmentBinding,
   mapPath,
   beginHosting,

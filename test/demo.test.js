@@ -93,6 +93,15 @@ test('demo site proves Web-Architecture-Reference-for-nodejshttp.md', async (t) 
     assert.equal(r.headers['cache-control'], 'no-store');
   }
 
+  // 2b. The guard cannot be bypassed with ".." through a public folder
+  for (const target of ['engine/guard.js', 'rh/home-page.js', 'server.js', 'app_data/login_sessions.json']) {
+    for (const up of ['..%2f', '%2e%2e/', '../', '..%5c', '%2e%2e%5c', 'components/..%2f..%2f', '..%20/', '%2f..%2f']) {
+      const r = await request(port, 'GET', `/js/${up}${target}`);
+      assert.equal(r.status, 404, `/js/${up}${target}`);
+      assert.doesNotMatch(r.body, /use strict|tokenHash/);
+    }
+  }
+
   // 3. Static files: versioned immutable vs unversioned no-cache
   const cssVer = await request(port, 'GET', '/css/site.css?v=20261224');
   assert.equal(cssVer.status, 200);

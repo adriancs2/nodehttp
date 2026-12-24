@@ -39,7 +39,7 @@ for (const name of REQUEST_PROPS) {
 
 const RESPONSE_PROPS = [
   'headersWritten', 'isClientConnected', 'keepAlive', 'isCompleted', 'headers', 'cookies',
-  'bufferOutput', 'suppressContent', 'isRequestBeingRedirected', 'cache',
+  'isRequestBeingRedirected', 'cache',
 ];
 const RESPONSE_RW = ['statusCode', 'statusDescription', 'contentType', 'charset', 'contentEncoding',
   'cacheControl', 'redirectLocation', 'bufferOutput', 'suppressContent'];
@@ -104,7 +104,6 @@ for (const name of RESPONSE_PROPS) {
   Object.defineProperty(Response, name, { enumerable: true, get: () => current().response[name] });
 }
 for (const name of RESPONSE_RW) {
-  if (name in Response) continue;
   Object.defineProperty(Response, name, {
     enumerable: true,
     get: () => current().response[name],

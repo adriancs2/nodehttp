@@ -2,8 +2,7 @@
 // Entry point for the Web Architecture Reference demo (default port: 8089).
 // Run: node examples/demo/server.js
 
-const path = require('node:path');
-const { WebApp, Request, Response } = require('../../src');
+const { WebApp, Request, Response, StaticFiles } = require('../../src');
 const { AppSession } = require('./engine/app-session');
 const HomePage = require('./rh/home-page');
 const BookPage = require('./rh/book-page');
@@ -18,6 +17,8 @@ const NotFoundPage = require('./rh/not-found-page');
 WebApp.contentRoot = __dirname;
 WebApp.options.maxRequestBodySize = 10 * 1024 * 1024; // 10 MB upload cap
 
+const STATIC_FOLDERS = ['css', 'js', 'assets'];
+
 async function onRequest() {
   let reqPath = Request.path.toLowerCase().trim().replace(/\/+$/, '');
   if (!reqPath) reqPath = '/';
@@ -27,9 +28,13 @@ async function onRequest() {
     return NotFoundPage.handleRequest();
   }
 
-  // 2. Static file handler
-  if (reqPath.startsWith('/css/') || reqPath.startsWith('/js/') || reqPath.startsWith('/assets/') || reqPath === '/favicon.ico') {
-    const filePath = WebApp.mapPath(reqPath);
+  // 2. Static file handler. safeCombine keeps the file inside its own folder: it returns null
+  //    for "/js/../engine/guard.js", which starts with "/js/" but points at a private folder.
+  const folder = STATIC_FOLDERS.find((f) => reqPath.startsWith(`/${f}/`));
+  if (folder || reqPath === '/favicon.ico') {
+    const filePath = folder
+      ? StaticFiles.safeCombine(WebApp.mapPath(`~/${folder}`), reqPath.slice(folder.length + 2))
+      : WebApp.mapPath('~/favicon.ico');
     const hasVersion = !!Request.queryString.get('v');
     Response.setHeader('Cache-Control', hasVersion
       ? 'public, max-age=31536000, immutable'

@@ -8,7 +8,7 @@ class ServerBinding {
   constructor(address, port, tls = null) {
     this.address = address;
     this.port = port;
-    this.tls = tls; // { key, cert, ... } makes the binding HTTPS
+    this.tls = tls; // { certFile, keyFile } or { cert, key } makes the binding HTTPS
   }
 
   get isHttps() {
@@ -39,7 +39,7 @@ class ServerOptions {
 
     /** Largest request body accepted; larger gives 413. Default 30 MB. */
     this.maxRequestBodySize = 30 * 1024 * 1024;
-    /** Concurrent connections; extra connections are closed immediately. */
+    /** Concurrent connections over all listeners; extra connections are closed immediately. */
     this.maxConnections = 10000;
     /** 0 = unlimited. */
     this.maxRequestsPerConnection = 0;
@@ -51,7 +51,9 @@ class ServerOptions {
     this.minRequestBodyBytesPerSecond = 240;
     this.minDataRateGracePeriodMs = 5000;
     this.tlsHandshakeTimeoutMs = 10000;
-    /** Time stop() waits for running requests before forcing connections closed. */
+    /** How often certFile / keyFile are checked for a renewed certificate. 0 = never. */
+    this.tlsReloadIntervalMs = 600000;
+    /** Total time stop() may take: running requests first, then background work. */
     this.shutdownTimeoutMs = 30000;
 
     /** Peer addresses whose X-Forwarded-For / X-Forwarded-Proto headers are believed. */
@@ -62,24 +64,40 @@ class ServerOptions {
     this.contentRoot = null;
     /** Include exception details in 500 pages. Development only. */
     this.detailedErrors = false;
-    /** Called for unhandled handler exceptions (in addition to the 500 page). */
+    /**
+     * (ctx, ex) => void. Called for unhandled exceptions and HttpExceptions with status 500 or
+     * higher, in addition to the error page. When this and `log` are both null, those errors
+     * are written to console.error.
+     */
     this.onUnhandledException = null;
-    /** Diagnostic messages from the server. */
+    /** (message) => void. Diagnostic messages from the server. */
     this.log = null;
   }
 
+  /** listenHttp(port) listens on 127.0.0.1; use listenHttp('0.0.0.0', port) for all interfaces. */
   listenHttp(address, port) {
     if (typeof address === 'number') {
       port = address;
-      address = '0.0.0.0';
+      address = '127.0.0.1';
     }
     this.bindings.push(new ServerBinding(address, port));
     return this;
   }
 
-  /** tls: { key, cert, ... } as accepted by node:tls. */
+  /**
+   * listenHttps(port, tls) listens on 127.0.0.1; listenHttps(address, port, tls) on the address.
+   * tls: { certFile, keyFile } (PEM paths, reloaded when the files change) or { cert, key }
+   * (PEM contents), plus any other node:tls option.
+   */
   listenHttps(address, port, tls) {
-    if (!tls || !tls.key || !tls.cert) throw new TypeError('listenHttps needs tls options with key and cert.');
+    if (typeof address === 'number') {
+      tls = port;
+      port = address;
+      address = '127.0.0.1';
+    }
+    if (!tls || !(tls.key || tls.keyFile) || !(tls.cert || tls.certFile)) {
+      throw new TypeError('HTTPS needs certFile and keyFile (paths), or cert and key (PEM contents).');
+    }
     this.bindings.push(new ServerBinding(address, port, tls));
     return this;
   }

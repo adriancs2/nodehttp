@@ -188,6 +188,68 @@ test('WebApp helpers: encoders and mapPath containment', () => {
   assert.throws(() => WebApp.mapPath('../../etc/passwd'), HttpException);
 });
 
+test('mapPath: accepts normal paths, rejects ".." inside the root and other unsafe paths', () => {
+  const root = WebApp.mapPath('~/');
+  assert.equal(WebApp.mapPath('~/css/site.css'), path.join(root, 'css', 'site.css'));
+  assert.equal(WebApp.mapPath('/css/site.css'), path.join(root, 'css', 'site.css'));
+  assert.equal(WebApp.mapPath('css\\site.css'), path.join(root, 'css', 'site.css'));
+  assert.equal(WebApp.mapPath('~/app_data/'), path.join(root, 'app_data', path.sep).slice(0, -1));
+  assert.equal(WebApp.mapPath('./a..b/.well-known'), path.join(root, 'a..b', '.well-known'));
+  for (const bad of ['/js/../engine/x.js', '/js/..\\engine\\x.js', '~/a/..', 'C:/x', '/a\0b', '/a\nb', '/a./b', '/a /b', '/js/.. /x']) {
+    assert.throws(() => WebApp.mapPath(bad), (ex) => ex instanceof HttpException && ex.httpCode === 400, JSON.stringify(bad));
+  }
+});
+
+test('Response facade: bufferOutput and suppressContent can be set', async () => {
+  const { server, port } = await startServer(() => {
+    if (Request.path === '/stream') {
+      Response.bufferOutput = false;
+      assert.equal(Response.bufferOutput, false);
+      Response.write('a');
+      Response.write('b');
+    } else {
+      Response.suppressContent = true;
+      assert.equal(Response.suppressContent, true);
+      Response.write('hidden');
+    }
+  });
+  try {
+    const s = await request(port, { path: '/stream' });
+    assert.equal(s.status, 200);
+    assert.equal(s.body, 'ab');
+    assert.equal(s.headers['transfer-encoding'], 'chunked');
+    const h = await request(port, { path: '/hidden' });
+    assert.equal(h.status, 200);
+    assert.equal(h.body, '');
+    assert.equal(h.headers['content-length'], '0');
+  } finally {
+    await server.stop();
+  }
+});
+
+test('setHeader replaces Content-Type and Location instead of sending them twice', async () => {
+  const { server, port } = await startServer(() => {
+    Response.setHeader('content-type', 'application/json');
+    assert.equal(Response.contentType, 'application/json');
+    Response.redirectLocation = '/old';
+    Response.setHeader('Location', '/new');
+    Response.write('{}');
+  });
+  try {
+    const raw = await new Promise((resolve, reject) => {
+      http.get({ host: '127.0.0.1', port, agent: false }, (res) => {
+        res.resume();
+        res.on('end', () => resolve(res.rawHeaders));
+      }).on('error', reject);
+    });
+    const values = (name) => raw.filter((_, i) => i % 2 === 1 && raw[i - 1].toLowerCase() === name);
+    assert.deepEqual(values('content-type'), ['application/json; charset=utf-8']);
+    assert.deepEqual(values('location'), ['/new']);
+  } finally {
+    await server.stop();
+  }
+});
+
 test('HttpContext.current is only set inside a run', () => {
   assert.equal(HttpContext.current, null);
   assert.throws(() => Request.path, /only available during an active HTTP request/);

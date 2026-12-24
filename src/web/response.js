@@ -168,6 +168,10 @@ class HttpResponse {
   setHeader(name, value) {
     this._ensureHeadersNotSent('Server cannot set header after HTTP headers have been sent.');
     validateHeader(name, value);
+    // These two have their own fields; storing them in `headers` as well would send them twice.
+    const l = name.toLowerCase();
+    if (l === 'content-type') { this._contentType = value; this._contentTypeExplicit = true; return; }
+    if (l === 'location') { this._redirectLocation = value; return; }
     this.headers.set(name, value);
   }
 
@@ -230,7 +234,12 @@ class HttpResponse {
   /**
    * Sends a file with automatic MIME type detection, browser caching (ETag, Last-Modified, 304)
    * and single byte-range support when the request asks for it. Returns false when the file
-   * does not exist or its type is not allowed.
+   * does not exist or its type is unknown.
+   *
+   * Setting contentType first allows any file type and keeps the current cacheControl
+   * ("private" unless changed). The file is sent whole, without validators or ranges, when
+   * output was already written, the status is not 200, or the application set one of the
+   * ETag / Last-Modified / Accept-Ranges / Content-Range headers itself.
    */
   transmitFile(filename) {
     if (!filename || !this._canWrite) return false;
@@ -242,17 +251,19 @@ class HttpResponse {
     }
     if (!st.isFile()) return false;
 
-    // Explicit content type or already buffered output: stream the raw file as is.
-    if (this._contentTypeExplicit || this._segments.length > 0 || this._headersSent) {
+    // Already buffered or sent output: append the raw file.
+    if (this._segments.length > 0 || this._headersSent) {
       this._transmitRawFile(filename, 0, st.size);
       return true;
     }
 
-    const contentType = MimeTypes.get(path.extname(filename));
+    const explicit = this._contentTypeExplicit;
+    const contentType = explicit ? this._contentType : MimeTypes.get(path.extname(filename));
     if (contentType === null) return false;
 
     const head = this._head;
-    if (head && head.method !== 'GET' && head.method !== 'HEAD') {
+    const isRead = !head || head.method === 'GET' || head.method === 'HEAD';
+    if (!isRead && !explicit) {
       this.statusCode = 405;
       this.appendHeader('Allow', 'GET, HEAD');
       this.contentType = 'text/plain';
@@ -264,9 +275,19 @@ class HttpResponse {
     const lastModified = new Date(Math.floor(st.mtimeMs / 1000) * 1000);
     const etag = `"${Math.floor(st.mtimeMs * 10000).toString(16)}-${length.toString(16)}"`;
 
-    this._contentType = contentType;
-    const hasVersion = head && (head.query || '').split('&').some((p) => p.startsWith('v='));
-    this._cacheControl = hasVersion ? 'public, max-age=31536000, immutable' : 'public, max-age=3600';
+    const appManaged = ['ETag', 'Last-Modified', 'Accept-Ranges', 'Content-Range'].some((n) => this.headers.contains(n));
+    const plain = !isRead || this._statusCode !== 200 || appManaged;
+    if (!explicit) {
+      this._contentType = contentType;
+      if (this._statusCode === 200) {
+        const hasVersion = head && (head.query || '').split('&').some((p) => p.startsWith('v='));
+        this._cacheControl = hasVersion ? 'public, max-age=31536000, immutable' : 'public, max-age=3600';
+      }
+    }
+    if (plain) {
+      this._transmitRawFile(filename, 0, length);
+      return true;
+    }
 
     this.appendHeader('Accept-Ranges', 'bytes');
     this.appendHeader('ETag', etag);

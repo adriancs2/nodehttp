@@ -1,6 +1,6 @@
 {
   "name": "@adriancs/nodehttp",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Zero-dependency HTTP/1.1 micro web framework for Node.js, built on node:http (llhttp).",
   "main": "src/index.js",
   "license": "Unlicense",

@@ -24,7 +24,7 @@ const nav = `<a href="/">Home</a>
       <a href="/contact">Contact</a>`;
 
 function page(title, heading) {
-  return `
+  return `<!DOCTYPE html>
 <html>
   <head>
     <title>${title}</title>

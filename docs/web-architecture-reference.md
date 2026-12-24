@@ -22,7 +22,7 @@ Every incoming request enters `onRequest()`. Guard private folders, serve static
 ```js
 'use strict';
 
-const { WebApp, Request, Response } = require('@adriancs/nodehttp');
+const { WebApp, Request, Response, StaticFiles } = require('@adriancs/nodehttp');
 const { AppSession } = require('./engine/app-session');
 const HomePage = require('./rh/home-page');
 const BookPage = require('./rh/book-page');
@@ -33,6 +33,8 @@ const NotFoundPage = require('./rh/not-found-page');
 
 WebApp.options.maxRequestBodySize = 10 * 1024 * 1024; // 10 MB upload cap
 
+const STATIC_FOLDERS = ['css', 'js', 'assets'];
+
 async function onRequest() {
   let path = Request.path.toLowerCase().trim().replace(/\/+$/, '');
   if (!path) path = '/';
@@ -42,9 +44,12 @@ async function onRequest() {
     return NotFoundPage.handleRequest();
   }
 
-  // 2. Static file handler
-  if (path.startsWith('/css/') || path.startsWith('/js/') || path.startsWith('/assets/') || path === '/favicon.ico') {
-    const filePath = WebApp.mapPath(path);
+  // 2. Static file handler (safeCombine returns null if the path leaves its own folder)
+  const folder = STATIC_FOLDERS.find((f) => path.startsWith(`/${f}/`));
+  if (folder || path === '/favicon.ico') {
+    const filePath = folder
+      ? StaticFiles.safeCombine(WebApp.mapPath(`~/${folder}`), path.slice(folder.length + 2))
+      : WebApp.mapPath('~/favicon.ico');
     const hasVersion = !!Request.queryString.get('v');
     Response.setHeader('Cache-Control', hasVersion
       ? 'public, max-age=31536000, immutable'
@@ -78,6 +83,8 @@ WebApp.run(8080, onRequest).catch((ex) => {
   process.exit(1);
 });
 ```
+
+> **Checking the start of the URL is not enough.** `Request.path` is already percent-decoded, so a request for `/js/..%2fengine/guard.js` arrives as `/js/../engine/guard.js`: it passes the private-folder check and still starts with `/js/`. Always resolve static files against their own folder with `StaticFiles.safeCombine()` (or serve them with `StaticFiles.tryServe()`), never against the application root. `transmitFile()` sends whatever physical path it is given and does no containment check of its own.
 
 ---
 
@@ -539,7 +546,7 @@ onRequest() (server.js)
   │
   ├──► Block private folders (/app_data, /data, /engine, /rh -> 404)
   │
-  ├──► Static files (/css/, /js/, /assets/ -> Response.transmitFile + Cache-Control: public, immutable if ?v= else public, no-cache)
+  ├──► Static files (/css/, /js/, /assets/ -> StaticFiles.safeCombine -> Response.transmitFile + Cache-Control: public, immutable if ?v= else public, no-cache)
   │
   ├──► await AppSession.tryRestoreFromCookie() (ssid -> RAM; lsid -> DB rehydrate)
   │
@@ -555,7 +562,7 @@ onRequest() (server.js)
   │    ApiHelper.writeHtml() (sets Content-Type, Cache-Control, Response.write)
   │
   ▼
-Handler resolves -> nodejshttp flushes HTTP/1.1 Response to Client
+Handler resolves -> nodehttp flushes HTTP/1.1 Response to Client
 ```
 
 ---
