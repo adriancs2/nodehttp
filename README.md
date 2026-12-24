@@ -1,4 +1,4 @@
-# nodehttp (`@adriancs/nodehttp`)
+# nodehttp
 
 > **A small, lightweight, zero-dependency HTTP/1.1 micro web framework for Node.js. No build step. A complete web development baseline.**
 
