@@ -1,4 +1,4 @@
-# nodehttp
+# @adriancs/nodehttp
 
 ![nodehttp: Node.js micro web framework and baseline library](https://raw.githubusercontent.com/adriancs2/nodehttp/main/docs/images/cover-nodehttp-intro.jpg)
 
