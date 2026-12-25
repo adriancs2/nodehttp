@@ -68,6 +68,9 @@ const isFile = (p) => {
   }
 };
 
+/** Dot files and folders (".git", ".env.json") are private by convention; ".well-known" is public (RFC 8615). */
+const isHidden = (rel) => rel.split('/').some((s) => s.startsWith('.') && s !== '.well-known');
+
 const digits = (s) => (s.length === 0 || s.length > 18 || !/^[0-9]+$/.test(s) ? null : Number(s));
 
 function resolveRoot(physical, appRoot) {
@@ -194,7 +197,7 @@ function tryServe(context, options) {
   const appRoot = require('../webapp').WebApp.applicationPhysicalPath;
   const root = resolveRoot(options.physicalPath, appRoot);
   const full = safeCombine(root, rel);
-  if (!full || !isFile(full)) return notFound(res, options);
+  if (!full || isHidden(rel) || !isFile(full)) return notFound(res, options);
 
   let contentType = MimeTypes.get(path.extname(full));
   if (contentType === null) {

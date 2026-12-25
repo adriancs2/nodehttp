@@ -17,6 +17,8 @@ const { htmlEncode } = require('../web/encoding');
 const { WebApp } = require('../webapp');
 const { toHead, readBody, connectionInfo } = require('./adapter');
 
+const SEND_PIECE = 64 * 1024;
+
 class HttpServer {
   /** @param options ServerOptions (see web/options.js) */
   constructor(options) {
@@ -252,24 +254,35 @@ class HttpServer {
 
   /** The sink HttpResponse writes to: maps its calls onto node's ServerResponse. */
   _sinkFor(req, res) {
+    /** Resolves when the client accepted the queued data, or closes the connection after sendTimeoutMs. */
+    const drained = () => new Promise((resolve) => {
+      let timer = null;
+      const done = () => {
+        clearTimeout(timer);
+        res.removeListener('drain', done);
+        res.removeListener('close', done);
+        resolve();
+      };
+      if (this.options.sendTimeoutMs > 0) {
+        timer = setTimeout(() => {
+          this.logMessage(`Closed ${req.method} ${req.url}: the client stopped receiving the response.`);
+          req.socket.destroy();
+        }, this.options.sendTimeoutMs);
+      }
+      res.on('drain', done);
+      res.on('close', done);
+    });
     return {
       start(status, reason, headers) {
         const flat = [];
         for (const h of headers) flat.push(h.name, h.value);
         res.writeHead(status, reason, flat);
       },
-      write(buf) {
-        if (res.destroyed) return Promise.resolve();
-        if (res.write(buf)) return Promise.resolve();
-        return new Promise((resolve) => {
-          const done = () => {
-            res.removeListener('drain', done);
-            res.removeListener('close', done);
-            resolve();
-          };
-          res.on('drain', done);
-          res.on('close', done);
-        });
+      async write(buf) {
+        // In pieces, so that the send timeout measures progress and not the size of the response.
+        for (let i = 0; i < buf.length && !res.destroyed; i += SEND_PIECE) {
+          if (!res.write(buf.subarray(i, i + SEND_PIECE))) await drained();
+        }
       },
       end() {
         if (!res.destroyed) res.end();

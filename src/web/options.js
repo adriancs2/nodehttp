@@ -50,6 +50,8 @@ class ServerOptions {
     /** Minimum average body upload rate after the grace period; slower clients get 408. */
     this.minRequestBodyBytesPerSecond = 240;
     this.minDataRateGracePeriodMs = 5000;
+    /** Longest wait for the client to accept the next 64 KB of a response; then the connection closes. 0 = never. */
+    this.sendTimeoutMs = 60000;
     this.tlsHandshakeTimeoutMs = 10000;
     /** How often certFile / keyFile are checked for a renewed certificate. 0 = never. */
     this.tlsReloadIntervalMs = 600000;

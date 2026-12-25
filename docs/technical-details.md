@@ -48,6 +48,7 @@ Configure options via `WebApp.options` or `new ServerOptions()`:
 | `bodyReadTimeoutMs` | `30000` (30s) | Idle timeout while reading request body. |
 | `minRequestBodyBytesPerSecond` | `240` | Minimum average upload rate after grace period (`408` if slower). |
 | `minDataRateGracePeriodMs` | `5000` (5s) | Grace period before enforcing `minRequestBodyBytesPerSecond`. |
+| `sendTimeoutMs` | `60000` (60s) | Longest wait for the client to accept the next 64 KB of a response; then the connection is closed (`0` = never). |
 | `tlsHandshakeTimeoutMs` | `10000` (10s) | TLS handshake timeout for `listenHttps`. |
 | `tlsReloadIntervalMs` | `600000` (10 min) | How often `certFile` / `keyFile` are checked for a renewed certificate (`0` = never). |
 | `shutdownTimeoutMs` | `30000` (30s) | Total time `stop()` may take: active requests first, then background work. |
@@ -66,9 +67,10 @@ When both `onUnhandledException` and `log` are `null`, those errors are written 
 
 - **Buffered by default**: `Response.write()` and `Response.binaryWrite()` buffer segments until the handler finishes, then send an exact `Content-Length`.
 - **Chunked streaming**: Calling `await Response.flush()` or setting `Response.bufferOutput = false` sends headers early and switches to `Transfer-Encoding: chunked` on HTTP/1.1.
-- **File streaming (`Response.transmitFile`)**: Streams files from disk in 64 KB chunks via `fs.createReadStream` with backpressure (`drain`), automatic MIME type lookup (`MimeTypes`), `ETag`, `Last-Modified`, `304 Not Modified`, `Accept-Ranges: bytes`, and single byte-range (`206` / `416` with `If-Range`). It returns `false` when the file does not exist or its type is unknown.
-  - Set `Response.contentType` first to send any file type. `Cache-Control` then stays `private` unless you change it; otherwise files are sent as `public`.
-  - The whole file is sent, without validators or ranges, when output was already written, the status is not `200`, or you set your own `ETag`, `Last-Modified`, `Accept-Ranges`, or `Content-Range` header.
+- **File streaming (`Response.transmitFile`)**: Streams files from disk in 64 KB chunks via `fs.createReadStream` with backpressure (`drain`), automatic MIME type lookup (`MimeTypes`), `ETag`, `Last-Modified`, `304 Not Modified`, `Accept-Ranges: bytes`, and single byte-range (`206` / `416` with `If-Range`). It returns `false` when the file does not exist, its type is unknown, or its name starts with `.`.
+  - Set `Response.contentType` first to send any file. `Cache-Control` then stays `private` unless you change it; otherwise files are sent as `public`.
+  - The whole file is sent, without validators or ranges, when output was already written, the status is not `200`, or you set your own `ETag`, `Last-Modified`, `Accept-Ranges`, `Content-Range`, or `Content-Length` header.
+- **Dot files**: `StaticFiles.tryServe()` does not serve files or folders whose name starts with `.` (such as `.git`), except `.well-known`. The Windows "hidden" attribute is not checked, because Node does not expose it.
 - **Path-traversal protection**: Both helpers reject `..` segments, colons, null bytes and other control characters, and segments ending with a dot or space (which Windows strips).
   - `StaticFiles.safeCombine(folder, relativePath)` keeps a request path inside one folder and returns `null` when it is unsafe. It also rejects backslashes and empty segments. Use it (or `StaticFiles.tryServe()`) for paths that come from a URL.
   - `WebApp.mapPath(virtualPath)` maps a path under the application root and throws `HttpException` (`400`) when it is unsafe. Backslashes are treated as `/`. It does not know which of your folders are private.

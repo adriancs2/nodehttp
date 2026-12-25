@@ -9,7 +9,7 @@ const https = require('node:https');
 const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
-const { WebApp, HttpServer, ServerOptions, HttpException, Request, Response } = require('../src');
+const { WebApp, HttpServer, ServerOptions, HttpException, HttpContext, Request, Response, StaticFiles, StaticFileOptions } = require('../src');
 const { selfSigned } = require('./helpers/self-signed');
 
 const ENV_PORTS = ['PORT', 'ASPNETCORE_PORT', 'HTTP_PLATFORM_PORT', 'ASPNETCORE_URLS'];
@@ -259,6 +259,67 @@ test('500 errors go to console.error unless the application handles them', async
   assert.equal(errors.length, 1);
 });
 
+test('a client that stops receiving is disconnected; a slow one that keeps going is not', async (t) => {
+  const size = 20 * 1024 * 1024;
+  const body = Buffer.alloc(size, 'x');
+  const logged = [];
+  const server = await start(t, () => Response.binaryWrite(body), (o) => {
+    o.sendTimeoutMs = 300;
+    o.log = (m) => logged.push(m);
+  });
+  const { port } = server.localEndpoints[0];
+  const connect = () => new Promise((resolve) => {
+    const s = net.connect(port, '127.0.0.1', () => { s.write('GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n'); resolve(s); });
+    s.on('error', () => {});
+    t.after(() => s.destroy());
+  });
+
+  const stalled = await connect();
+  stalled.pause();
+  for (let i = 0; i < 150 && server.activeRequests > 0 || i < 10; i++) await sleep(20);
+  assert.equal(server.activeRequests, 0);
+  assert.equal(logged.length, 1);
+  assert.match(logged[0], /stopped receiving/);
+
+  // Pauses shorter than the timeout; the whole transfer takes longer than the timeout.
+  const slow = await connect();
+  let received = 0;
+  let next = 2 * 1024 * 1024;
+  const started = Date.now();
+  await new Promise((resolve) => {
+    slow.on('data', (c) => {
+      received += c.length;
+      if (received >= next) { next += 2 * 1024 * 1024; slow.pause(); setTimeout(() => slow.resume(), 60); }
+    });
+    slow.on('close', resolve);
+  });
+  assert.ok(received > size, `received ${received}`);
+  assert.ok(Date.now() - started > 400);
+  assert.equal(logged.length, 1);
+});
+
+test('files and folders starting with "." are not served, except .well-known', async (t) => {
+  const dir = tempDir(t);
+  for (const d of ['.git', '.well-known']) fs.mkdirSync(path.join(dir, d));
+  for (const f of ['.env.json', '.git/data.json', '.well-known/security.txt', 'a.json']) fs.writeFileSync(path.join(dir, f), 'content');
+  const files = new StaticFileOptions('/', dir);
+  const server = await start(t, () => {
+    if (Request.queryString.get('send')) {
+      if (Request.queryString.get('type')) Response.contentType = 'application/json';
+      if (!Response.transmitFile(path.join(dir, Request.path.slice(1)))) Response.statusCode = 404;
+      return;
+    }
+    StaticFiles.tryServe(HttpContext.current, files);
+  });
+  const status = async (p) => (await send(`http://127.0.0.1:${server.localEndpoints[0].port}${p}`)).status;
+  assert.equal(await status('/a.json'), 200);
+  assert.equal(await status('/.well-known/security.txt'), 200);
+  assert.equal(await status('/.env.json'), 404);
+  assert.equal(await status('/.git/data.json'), 404);
+  assert.equal(await status('/.env.json?send=1'), 404);
+  assert.equal(await status('/.env.json?send=1&type=1'), 200); // chosen by the application
+});
+
 test('transmitFile with an explicit content type: validators and ranges, private caching', async (t) => {
   const dir = tempDir(t);
   const file = path.join(dir, 'report.dat'); // unknown extension
@@ -268,6 +329,7 @@ test('transmitFile with an explicit content type: validators and ranges, private
     if (Request.path === '/error') Response.statusCode = 503;
     if (Request.path === '/own') Response.setHeader('ETag', '"mine"');
     Response.contentType = 'application/pdf';
+    if (Request.path === '/length') { Response.bufferOutput = false; Response.appendHeader('Content-Length', '10'); }
     assert.equal(Response.transmitFile(file), true);
   });
   const base = `http://127.0.0.1:${server.localEndpoints[0].port}`;
@@ -293,4 +355,7 @@ test('transmitFile with an explicit content type: validators and ranges, private
   const own = await send(`${base}/own`, { headers: { Range: 'bytes=2-4' } });
   assert.equal(own.status, 200);
   assert.equal(own.headers.etag, '"mine"');
+  const length = await send(`${base}/length`, { headers: { Range: 'bytes=2-4' } });
+  assert.equal(length.status, 200);
+  assert.equal(length.body, '0123456789');
 });

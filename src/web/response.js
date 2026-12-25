@@ -234,12 +234,12 @@ class HttpResponse {
   /**
    * Sends a file with automatic MIME type detection, browser caching (ETag, Last-Modified, 304)
    * and single byte-range support when the request asks for it. Returns false when the file
-   * does not exist or its type is unknown.
+   * does not exist, its type is unknown, or its name starts with "." (".secrets.json").
    *
-   * Setting contentType first allows any file type and keeps the current cacheControl
+   * Setting contentType first allows any file and keeps the current cacheControl
    * ("private" unless changed). The file is sent whole, without validators or ranges, when
    * output was already written, the status is not 200, or the application set one of the
-   * ETag / Last-Modified / Accept-Ranges / Content-Range headers itself.
+   * ETag / Last-Modified / Accept-Ranges / Content-Range / Content-Length headers itself.
    */
   transmitFile(filename) {
     if (!filename || !this._canWrite) return false;
@@ -258,6 +258,7 @@ class HttpResponse {
     }
 
     const explicit = this._contentTypeExplicit;
+    if (!explicit && path.basename(filename).startsWith('.')) return false;
     const contentType = explicit ? this._contentType : MimeTypes.get(path.extname(filename));
     if (contentType === null) return false;
 
@@ -275,7 +276,7 @@ class HttpResponse {
     const lastModified = new Date(Math.floor(st.mtimeMs / 1000) * 1000);
     const etag = `"${Math.floor(st.mtimeMs * 10000).toString(16)}-${length.toString(16)}"`;
 
-    const appManaged = ['ETag', 'Last-Modified', 'Accept-Ranges', 'Content-Range'].some((n) => this.headers.contains(n));
+    const appManaged = ['ETag', 'Last-Modified', 'Accept-Ranges', 'Content-Range', 'Content-Length'].some((n) => this.headers.contains(n));
     const plain = !isRead || this._statusCode !== 200 || appManaged;
     if (!explicit) {
       this._contentType = contentType;

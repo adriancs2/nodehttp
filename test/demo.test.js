@@ -175,10 +175,14 @@ test('demo site proves Web-Architecture-Reference-for-nodejshttp.md', async (t) 
   const expStart = await formPost(port, '/bookapi', { action: 'start-export' }, aliceJar);
   assert.equal(expStart.status, 200);
   const taskId = JSON.parse(expStart.body).data.id;
-  await new Promise((r) => setTimeout(r, 450));
-  const expPoll = await formPost(port, '/bookapi', { action: 'task-status', taskId }, aliceJar);
-  assert.equal(expPoll.status, 200);
-  assert.equal(JSON.parse(expPoll.body).data.status, 'done');
+  let status = '';
+  for (let i = 0; i < 100 && status !== 'done'; i++) {
+    await new Promise((r) => setTimeout(r, 50));
+    const expPoll = await formPost(port, '/bookapi', { action: 'task-status', taskId }, aliceJar);
+    assert.equal(expPoll.status, 200);
+    status = JSON.parse(expPoll.body).data.status;
+  }
+  assert.equal(status, 'done');
 
   // Cleanup created book
   const del = await formPost(port, '/bookapi', { action: 'delete-book', id: String(createdId) }, aliceJar);
