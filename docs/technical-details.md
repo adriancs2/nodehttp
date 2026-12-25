@@ -18,7 +18,7 @@ This document describes what is inside `nodehttp`, how requests flow through the
 ## Request Lifecycle
 
 1. `node:http` / `node:https` parses the HTTP/1.1 request head via `llhttp`.
-2. `HttpServer._onRequest()` checks `maxRequestsPerConnection` and constructs the request head and `HttpResponse`.
+2. `checkRequest()` refuses what `llhttp` tolerates but RFC 9112 does not, then closes the connection: repeated or invalid `Host` (`400`), fragments, userinfo or a relative target (`400`), `Transfer-Encoding` in HTTP/1.0 (`400`) or with codings other than `chunked` (`501`), HTTP/2.0 (`505`). Requests that `llhttp` itself refuses get `400`, `408`, `414`, `431`, `501`, or `505`. `CONNECT` gets `501`. After that, `HttpServer._onRequest()` checks `maxRequestsPerConnection` and constructs the request head and `HttpResponse`.
 3. `readBody()` reads the request body, enforcing:
    - `maxRequestBodySize` (rejects with `413 Content Too Large`)
    - `bodyReadTimeoutMs` (rejects with `408 Request Timeout`)

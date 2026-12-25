@@ -15,7 +15,7 @@ const { HttpException, HttpResponseEndException } = require('../web/errors');
 const { HttpStatus } = require('../core/headers');
 const { htmlEncode } = require('../web/encoding');
 const { WebApp } = require('../webapp');
-const { toHead, readBody, connectionInfo } = require('./adapter');
+const { checkRequest, parserProblem, toHead, readBody, connectionInfo } = require('./adapter');
 
 const SEND_PIECE = 64 * 1024;
 
@@ -30,6 +30,8 @@ class HttpServer {
     this._servers = [];
     this._sockets = new Set();
     this._busy = new Map(); // open socket (TLSSocket for HTTPS) -> requests being answered on it
+    this._refused = new WeakSet(); // sockets with a refused request: nothing after it is answered
+    this._responses = new WeakMap(); // socket -> node's latest ServerResponse on it
     this._served = new WeakMap(); // socket -> requests served on it
     this._tlsTimers = [];
     this._started = false;
@@ -86,6 +88,8 @@ class HttpServer {
     const nodeOptions = {
       maxHeaderSize: o.parser.maxHeaderBytes,
       headersTimeout: o.requestHeadersTimeoutMs,
+      // Node looks for connections over headersTimeout only this often (its default is 30 s).
+      connectionsCheckingInterval: Math.min(Math.max(Math.floor(o.requestHeadersTimeoutMs / 4), 250), 5000),
       keepAliveTimeout: o.keepAliveTimeoutMs,
       requestTimeout: 0, // total time is not capped; body pacing is enforced in readBody
     };
@@ -117,6 +121,8 @@ class HttpServer {
       this._busy.set(socket, 0);
       socket.once('close', () => this._busy.delete(socket));
     });
+    srv.on('clientError', (e, socket) => this._onClientError(e, socket));
+    srv.on('connect', (req, socket) => this._refuseRaw(socket, { status: 501, message: 'CONNECT is not supported.' }));
     srv.on('tlsClientError', (e) => this.logMessage(`TLS handshake failed on ${binding}: ${e.message}`));
     return srv;
   }
@@ -208,7 +214,49 @@ class HttpServer {
     });
   }
 
+  /** Requests that Node's parser refused, and connections that took too long to send one. */
+  _onClientError(err, socket) {
+    const answered = this._responses.get(socket);
+    const silent = err.code === 'ERR_HTTP_REQUEST_TIMEOUT' && socket.bytesRead === 0;
+    const isHttp = err.code === 'ERR_HTTP_REQUEST_TIMEOUT' || String(err.code).startsWith('HPE_');
+    // Nothing to answer: not an HTTP problem, no request at all, or an answer is already on its way.
+    if (!isHttp || silent || !socket.writable || (answered && answered.headersSent && !answered.writableFinished)) {
+      socket.destroy();
+      return;
+    }
+    this._refuseRaw(socket, parserProblem(err));
+  }
+
+  /** Answers without a ServerResponse, then closes. */
+  _refuseRaw(socket, { status, message }) {
+    if (this._refused.has(socket)) return;
+    this._refused.add(socket);
+    socket.on('error', () => {});
+    const body = `${status} ${HttpStatus.reasonPhrase(status)}: ${message}\r\n`;
+    socket.end(`HTTP/1.1 ${status} ${HttpStatus.reasonPhrase(status)}\r\nDate: ${new Date().toUTCString()}\r\n`
+      + `Content-Type: text/plain; charset=utf-8\r\nContent-Length: ${Buffer.byteLength(body)}\r\nConnection: close\r\n\r\n${body}`);
+    // Not at once: closing with unread data resets the connection and the client may lose the answer.
+    setTimeout(() => socket.destroy(), 500).unref();
+  }
+
+  /** Answers a request that Node accepted but checkRequest did not, then closes. */
+  _refuseRequest(req, res, { status, message }) {
+    this._refused.add(req.socket);
+    const body = `${status} ${HttpStatus.reasonPhrase(status)}: ${message}\r\n`;
+    res.writeHead(status, HttpStatus.reasonPhrase(status), {
+      'Content-Type': 'text/plain; charset=utf-8', 'Content-Length': Buffer.byteLength(body), Connection: 'close',
+    });
+    res.end(body);
+  }
+
   async _onRequest(req, res, binding) {
+    if (this._refused.has(req.socket)) return; // pipelined after a refused request
+    this._responses.set(req.socket, res);
+    const problem = checkRequest(req);
+    if (problem) {
+      this._refuseRequest(req, res, problem);
+      return;
+    }
     this._trackRequest(req.socket, res);
     this._totalRequests++;
     this._activeRequests++;

@@ -181,6 +181,78 @@ test('raw socket: malformed request gets 400 and the connection closes', async (
   }
 });
 
+/** Sends raw bytes; resolves with everything received until the server closes (or after waitMs). */
+function raw(port, text, waitMs = 3000) {
+  return new Promise((resolve) => {
+    const s = net.connect(port, '127.0.0.1', () => s.write(text, 'latin1'));
+    let data = '';
+    const timer = setTimeout(() => { data += '[open]'; s.destroy(); }, waitMs);
+    s.on('data', (d) => { data += d.toString('latin1'); });
+    s.on('error', () => {});
+    s.on('close', () => { clearTimeout(timer); resolve(data); });
+  });
+}
+
+test('requests that llhttp accepts but RFC 9112 refuses never reach the handler', async () => {
+  const seen = [];
+  const { server, port } = await startServer((ctx) => { seen.push(ctx.request.rawUrl); });
+  const H = 'Host: h\r\n';
+  // Each is followed by a second request on the same connection, which must not be served either.
+  const cases = [
+    [400, 'GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n'],
+    [400, 'GET / HTTP/1.1\r\nHost: a/b\r\n\r\n'],
+    [400, 'GET / HTTP/1.1\r\nHost: a@b\r\n\r\n'],
+    [400, `GET /a#b HTTP/1.1\r\n${H}\r\n`],
+    [400, `GET * HTTP/1.1\r\n${H}\r\n`],
+    [400, `GET http://user@evil/ HTTP/1.1\r\n${H}\r\n`],
+    [400, 'GET http:///x HTTP/1.1\r\nHost: h\r\n\r\n'],
+    [505, `GET / HTTP/2.0\r\n${H}\r\n`],
+    [501, `POST / HTTP/1.1\r\n${H}Transfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n`],
+    [400, 'POST / HTTP/1.0\r\nConnection: keep-alive\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n'],
+    [501, `BREW / HTTP/1.1\r\n${H}\r\n`],
+    [501, `CONNECT a:443 HTTP/1.1\r\n${H}\r\n`],
+    [414, `GET /${'a'.repeat(70000)} HTTP/1.1\r\n${H}\r\n`],
+    [431, `GET / HTTP/1.1\r\n${H}X: ${'a'.repeat(70000)}\r\n\r\n`],
+  ];
+  try {
+    for (const [status, request] of cases) {
+      const text = await raw(port, `${request}GET /second HTTP/1.1\r\n${H}\r\n`);
+      const name = JSON.stringify(request.slice(0, 60));
+      assert.match(text, new RegExp(`^HTTP/1\\.1 ${status} `), name);
+      assert.equal(text.match(/HTTP\/1\.1 \d/g).length, 1, name);
+      assert.match(text, /Connection: close/i, name);
+      assert.doesNotMatch(text, /\[open\]/, name);
+    }
+    assert.deepEqual(seen, []);
+  } finally {
+    await server.stop();
+  }
+});
+
+test('absolute request target: its host counts, its path is taken as sent', async () => {
+  const { server, port } = await startServer((ctx) => {
+    const r = ctx.request;
+    ctx.response.write([r.url.host, r.headers.get('host'), r.head.path, r.path, r.queryString.get('a'), r.rawUrl].join('|'));
+  });
+  try {
+    const text = await raw(port, 'GET http://right:81/x/%2e%2e/y?a=1 HTTP/1.1\r\nHost: wrong\r\nConnection: close\r\n\r\n');
+    assert.match(text, /\r\n\r\nright:81\|right:81\|\/x\/%2e%2e\/y\|\/x\/\.\.\/y\|1\|\/x\/%2e%2e\/y\?a=1$/);
+    assert.match(await raw(port, 'GET http://h?a=2 HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n'), /h\|h\|\/\|\/\|2\|\/\?a=2$/);
+  } finally {
+    await server.stop();
+  }
+});
+
+test('request headers must arrive within requestHeadersTimeoutMs', async () => {
+  const { server, port } = await startServer(() => {}, (o) => { o.requestHeadersTimeoutMs = 400; });
+  try {
+    assert.match(await raw(port, 'GET / HTTP/1.1\r\nHost:'), /^HTTP\/1\.1 408 /);
+    assert.equal(await raw(port, ''), ''); // silent: closed without an answer
+  } finally {
+    await server.stop();
+  }
+});
+
 test('WebApp helpers: encoders and mapPath containment', () => {
   assert.equal(WebApp.htmlEncode('<a href="x">&'), '&lt;a href=&quot;x&quot;&gt;&amp;');
   assert.equal(WebApp.htmlDecode('&lt;b&gt; &#65; &#x42;'), '<b> A B');

@@ -1,6 +1,6 @@
 # @adriancs/nodehttp
 
-![nodehttp: Node.js micro web framework and baseline library](https://raw.githubusercontent.com/adriancs2/nodehttp/main/docs/images/cover-nodehttp-intro.jpg)
+![nodehttp: Node.js micro web framework and baseline library](https://raw.githubusercontent.com/adriancs2/nodehttp/main/docs/images/introduction-adriancs-nodehttp.jpg)
 
 > **A small, lightweight, zero-dependency HTTP/1.1 micro web framework for Node.js. No build step. A practical web development baseline.**
 
