@@ -17,7 +17,7 @@ This reference defines the **Pageless Web Architecture** for building fast, zero
 
 ## Entry Point, Static Files & Routing (`server.js`)
 
-Every incoming request enters `onRequest()`. Guard private folders, serve static files via `Response.transmitFile`, restore user session state, and route via a `switch (path)`. Every feature uses **two routes**: a page handler (`/books`) and an API handler (`/bookapi`).
+Every incoming request enters `onRequest()`. Put **all** public static files (shared and per-module `css/`, `js/`, `images/`) inside a single `/assets/` folder so static routing is **one single `if` check** instead of scanning a list of folders on every dynamic request. Then restore user session state and route via `switch (path)`. Every feature uses **two routes**: a page handler (`/books`) and an API handler (`/bookapi`).
 
 ```js
 'use strict';
@@ -33,8 +33,6 @@ const NotFoundPage = require('./rh/not-found-page');
 
 WebApp.options.maxRequestBodySize = 10 * 1024 * 1024; // 10 MB upload cap
 
-const STATIC_FOLDERS = ['css', 'js', 'assets'];
-
 async function onRequest() {
   let path = Request.path.toLowerCase().trim().replace(/\/+$/, '');
   if (!path) path = '/';
@@ -44,12 +42,10 @@ async function onRequest() {
     return NotFoundPage.handleRequest();
   }
 
-  // 2. Static file handler (safeCombine returns null if the path leaves its own folder)
-  const folder = STATIC_FOLDERS.find((f) => path.startsWith(`/${f}/`));
-  if (folder || path === '/favicon.ico') {
-    const filePath = folder
-      ? StaticFiles.safeCombine(WebApp.mapPath(`~/${folder}`), path.slice(folder.length + 2))
-      : WebApp.mapPath('~/favicon.ico');
+  // 2. Single static file branch: all public folders live under /assets/
+  //    (safeCombine returns null if the path leaves the assets folder)
+  if (path.startsWith('/assets/')) {
+    const filePath = StaticFiles.safeCombine(WebApp.mapPath('~/assets'), path.slice(8));
     const hasVersion = !!Request.queryString.get('v');
     Response.setHeader('Cache-Control', hasVersion
       ? 'public, max-age=31536000, immutable'
@@ -66,9 +62,10 @@ async function onRequest() {
   // 4. Application route switch
   switch (path) {
     case '/':
-    case '/home':    return HomePage.handleRequest();
-    case '/books':   return BookPage.handleRequest();
-    case '/bookapi': return BookPageApi.handleRequest();
+    case '/home':        return HomePage.handleRequest();
+    case '/books':       return BookPage.handleRequest();
+    case '/bookapi':     return BookPageApi.handleRequest();
+    case '/favicon.ico': Response.transmitFile(WebApp.mapPath('~/assets/images/favicon.ico')); return;
   }
 
   // 5. Prefix routes for parameterized URLs (avoid query strings on page URLs)
@@ -84,7 +81,9 @@ WebApp.run(8080, onRequest).catch((ex) => {
 });
 ```
 
-> **Checking the start of the URL is not enough.** `Request.path` is already percent-decoded, so a request for `/js/..%2fengine/guard.js` arrives as `/js/../engine/guard.js`: it passes the private-folder check and still starts with `/js/`. Always resolve static files against their own folder with `StaticFiles.safeCombine()` (or serve them with `StaticFiles.tryServe()`), never against the application root. `transmitFile()` sends whatever physical path it is given and does no containment check of its own.
+> **Why one `/assets/` folder instead of multiple static prefixes?** Grouping `assets/css/`, `assets/js/`, `assets/images/`, and module folders like `assets/acc/js/` or `assets/hostel/css/` under one `/assets/` prefix means every dynamic request does **1 prefix check** instead of N, creates one clear security boundary (public inside `assets/`, private everywhere else), and maps to a single `location /assets/` rule in Nginx or a CDN.
+
+> **Checking the start of the URL is not enough.** `Request.path` is already percent-decoded, so a request for `/assets/..%2fengine/guard.js` arrives as `/assets/../engine/guard.js`: it passes the private-folder check and still starts with `/assets/`. Always resolve static files against their own folder with `StaticFiles.safeCombine()` (or serve them with `StaticFiles.tryServe()`), never against the application root. `transmitFile()` sends whatever physical path it is given and does no containment check of its own.
 
 ---
 
@@ -127,8 +126,11 @@ WebApp.run(8080, onRequest).catch((ex) => {
     book-page.js
     book-page-api.js          <-- API Handlers
     not-found-page.js
-/css/ (site.css, books.css, components/book-picker.css)
-/js/  (site.js, books.js, components/book-picker.js)
+/assets/                      <-- Single public static root (1 if-check in onRequest)
+    css/    (site.css, books.css, components/book-picker.css)
+    js/     (site.js, books.js, components/book-picker.js)
+    images/ (favicon.ico, logo.png)
+    acc/    (optional per-module subfolders: css/, js/, images/)
 /app_data/uploads/            <-- Private uploaded files (never served directly)
 ```
 
@@ -240,8 +242,8 @@ function handleRequest() {
     title: 'Home',
     description: 'Welcome',
     bodyClass: 'page-home',
-    extraHeaderText: StaticAsset.css('/css/home.css'),
-    extraFooterText: StaticAsset.script('/js/home.js'),
+    extraHeaderText: StaticAsset.css('/assets/css/home.css'),
+    extraFooterText: StaticAsset.script('/assets/js/home.js'),
   });
 
   const html = pt.generateHtmlHeader() + `
@@ -279,7 +281,7 @@ const StaticAsset = {
     return `<link rel='stylesheet' href='${urlPath}?v=${StaticAsset.version(urlPath)}' />`;
   },
   component(name) {
-    return StaticAsset.css(`/css/components/${name}.css`) + '\n' + StaticAsset.script(`/js/components/${name}.js`);
+    return StaticAsset.css(`/assets/css/components/${name}.css`) + '\n' + StaticAsset.script(`/assets/js/components/${name}.js`);
   },
 };
 
@@ -306,9 +308,9 @@ module.exports = { StaticAsset };
 
 2. **Static Behavior in External Files**: All logic and event listeners live in external `.js` files loaded via `StaticAsset.script()`.
 3. **File Scoping**:
-   * `site.js`: App-wide logic (must guard element lookups: `if (!el) return`).
-   * `/js/<page>.js`: Page-specific logic.
-   * `/js/components/<name>.js`: Reusable widgets (IIFE exposing constructor on `window`, receives data via `options`, DOM queries scoped to mount point, implements `destroy()`).
+   * `/assets/js/site.js`: App-wide logic (must guard element lookups: `if (!el) return`).
+   * `/assets/js/<page>.js`: Page-specific logic.
+   * `/assets/js/components/<name>.js`: Reusable widgets (IIFE exposing constructor on `window`, receives data via `options`, DOM queries scoped to mount point, implements `destroy()`).
 4. **Execution Timing**: Data islands precede script tags. Defer DOM execution to `document.addEventListener('DOMContentLoaded', ...)` inside the external file.
 5. **Print-Document Exception**: Routes whose primary output is a printable HTML document should be server-rendered as final static HTML and contain **no JavaScript at all**, avoiding timing/race issues in browser or headless Chromium printing.
 
@@ -316,9 +318,9 @@ module.exports = { StaticAsset };
 
 ## CSS Organization Rules
 
-1. **App-wide (`/css/site.css`)**: Shared layout, reset, colors, navbar/footer.
-2. **Page-specific (`/css/<page>.css`)**: Scoped under `bodyClass` (e.g., `.page-books .card { ... }`).
-3. **Component (`/css/components/<name>.css`)**: Scoped by component prefix (e.g., `.bookpicker-item`).
+1. **App-wide (`/assets/css/site.css`)**: Shared layout, reset, colors, navbar/footer.
+2. **Page-specific (`/assets/css/<page>.css`)**: Scoped under `bodyClass` (e.g., `.page-books .card { ... }`).
+3. **Component (`/assets/css/components/<name>.css`)**: Scoped by component prefix (e.g., `.bookpicker-item`).
 4. **Dynamic Styles**: Emit dynamic CSS values as custom properties in inline data islands (`<style>:root { --brand: #E0F3EF; }</style>`); keep rules in `.css` files.
 5. **Print-Document Exception**: For print/PDF-oriented HTML documents, prefer a **self-contained `<style>...</style>` block inside `<head>`** rather than external CSS fetches, making headless rendering deterministic. Keep normal interactive pages on versioned external CSS via `StaticAsset.css()`.
 
@@ -546,7 +548,7 @@ onRequest() (server.js)
   │
   ├──► Block private folders (/app_data, /data, /engine, /rh -> 404)
   │
-  ├──► Static files (/css/, /js/, /assets/ -> StaticFiles.safeCombine -> Response.transmitFile + Cache-Control: public, immutable if ?v= else public, no-cache)
+  ├──► Static files (single check: /assets/ -> StaticFiles.safeCombine -> Response.transmitFile + Cache-Control: public, immutable if ?v= else public, no-cache)
   │
   ├──► await AppSession.tryRestoreFromCookie() (ssid -> RAM; lsid -> DB rehydrate)
   │
